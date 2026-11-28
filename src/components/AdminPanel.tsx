@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useState, useEffect } from 'react';
 import {
   X,
   Settings,
@@ -12,12 +12,9 @@ import {
   Plus,
   Trash2,
   History,
-  Download,
 } from 'lucide-react';
-import { BranchConfig, Seller, SedeHistoryEntry } from '../types';
+import { BranchConfig, Seller } from '../types';
 import { formatARS } from '../utils/formatters';
-import { fetchSedeHistoryList, fetchSedeHistoryEntryFull } from '../lib/sedeData';
-import { buildSedeMonthCSV, downloadCSV } from '../utils/csvExport';
 
 interface AdminPanelProps {
   isOpen: boolean;
@@ -30,11 +27,6 @@ interface AdminPanelProps {
   onResetMonthSales: () => void;
   onLoadDemoData: () => void;
 }
-
-const MONTH_NAMES_ES = [
-  'Enero', 'Febrero', 'Marzo', 'Abril', 'Mayo', 'Junio',
-  'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre',
-];
 
 export const AdminPanel: React.FC<AdminPanelProps> = ({
   isOpen,
@@ -63,11 +55,26 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
   const [localSellers, setLocalSellers] = useState<Seller[]>([...sellers]);
   const [savedSuccess, setSavedSuccess] = useState(false);
 
-  // Histórico de meses anteriores
-  const [historyList, setHistoryList] = useState<SedeHistoryEntry[] | null>(null);
-  const [historyLoading, setHistoryLoading] = useState(false);
-  const [historyError, setHistoryError] = useState<string | null>(null);
-  const [exportingId, setExportingId] = useState<string | null>(null);
+  // Este panel queda montado (oculto) todo el tiempo. Cada vez que se ABRE, se vuelven a
+  // copiar los valores ACTUALES de la sede. Antes la copia de vendedores se hacía una sola
+  // vez al cargar la página, y al guardar se pisaban con esa copia vieja todas las ventas
+  // cargadas desde entonces.
+  useEffect(() => {
+    if (!isOpen) return;
+    setBranchName(config.branchName);
+    setGlobalTarget(config.globalTarget);
+    setAutoSumGlobalTarget(config.autoSumGlobalTarget);
+    setCustomDailyTarget(
+      config.customDailyTarget || Math.round(config.globalTarget / Math.max(1, config.totalWorkingDays))
+    );
+    setIsSaturdayMode(config.isSaturdayMode || false);
+    setSaturdayBranchTarget(
+      config.saturdayBranchTarget || Math.round((config.globalTarget / Math.max(1, config.totalWorkingDays)) * 0.6)
+    );
+    setLocalSellers(sellers.map((s) => ({ ...s })));
+    // Solo al abrir: no queremos pisar lo que se está tipeando si llegan datos de otro dispositivo.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -151,7 +158,22 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
       saturdayBranchTarget: Number(saturdayBranchTarget) || undefined,
     };
 
-    onSaveConfig(newConfig, localSellers);
+    // Se aplican SOLO los campos que este panel edita (nombre y objetivos) sobre los vendedores
+    // ACTUALES — así nunca se pisan ventas, artículos ni débitos cargados mientras tanto.
+    const mergedSellers: Seller[] = localSellers.map((edited) => {
+      const live = sellers.find((s) => s.id === edited.id);
+      if (!live) return edited; // vendedor nuevo creado en este panel
+      return {
+        ...live,
+        name: edited.name,
+        individualTarget: edited.individualTarget,
+        saturdayTarget: edited.saturdayTarget,
+        articulosTarget: edited.articulosTarget,
+        debitosAutomaticosTarget: edited.debitosAutomaticosTarget,
+      };
+    });
+
+    onSaveConfig(newConfig, mergedSellers);
     setSavedSuccess(true);
     setTimeout(() => {
       setSavedSuccess(false);
@@ -159,33 +181,9 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
     }, 500);
   };
 
-  const handleLoadHistory = async () => {
-    if (!sedeId) return;
-    setHistoryLoading(true);
-    setHistoryError(null);
-    try {
-      const list = await fetchSedeHistoryList(sedeId);
-      setHistoryList(list);
-    } catch (err: any) {
-      setHistoryError(err.message || 'No se pudo cargar el histórico.');
-    } finally {
-      setHistoryLoading(false);
-    }
-  };
-
-  const handleExportHistoryEntry = async (entry: SedeHistoryEntry) => {
-    setExportingId(entry.id);
-    try {
-      const full = await fetchSedeHistoryEntryFull(entry.id);
-      if (!full) throw new Error('No se encontró ese mes.');
-      const csv = buildSedeMonthCSV(full.config, full.sellers);
-      const fileName = `${entry.branchName}_${MONTH_NAMES_ES[entry.month - 1]}_${entry.year}.csv`.replace(/\s+/g, '_');
-      downloadCSV(fileName, csv);
-    } catch (err: any) {
-      setHistoryError(err.message || 'No se pudo exportar ese mes.');
-    } finally {
-      setExportingId(null);
-    }
+  // Acciones destructivas: siempre piden confirmación (un clic de más no debe borrar el mes).
+  const confirmAndRun = (message: string, action: () => void) => {
+    if (window.confirm(message)) action();
   };
 
   return (
@@ -311,7 +309,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
                   Período (automático)
                 </label>
                 <div className="w-full bg-zinc-900/60 border border-zinc-800 rounded-lg px-3 py-1.5 text-zinc-400 text-xs">
-                  {config.periodName} — Día {config.currentWorkingDay} de {config.totalWorkingDays}
+                  {config.periodName} — Día {config.currentWorkingDay} ({config.totalWorkingDays} días laborables)
                 </div>
               </div>
             </div>
@@ -490,58 +488,14 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
 
           {/* Sección 5: Histórico de Meses Anteriores */}
           <div className="bg-zinc-950 rounded-xl p-3.5 border border-zinc-800">
-            <div className="flex items-center justify-between mb-2.5">
-              <h4 className="text-xs font-bold text-zinc-400 flex items-center gap-2">
-                <History className="h-4 w-4 text-yellow-400" />
-                <span>Histórico de Meses Anteriores</span>
-              </h4>
-              {historyList === null && (
-                <button
-                  type="button"
-                  onClick={handleLoadHistory}
-                  disabled={historyLoading}
-                  className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 text-[11px] font-semibold cursor-pointer disabled:opacity-60"
-                >
-                  {historyLoading ? 'Cargando...' : 'Ver histórico'}
-                </button>
-              )}
-            </div>
-
-            {historyError && (
-              <div className="mb-2 px-3 py-2 rounded-lg bg-red-500/10 border border-red-500/30 text-[11px] text-red-400">
-                {historyError}
-              </div>
-            )}
-
-            {historyList !== null && (
-              historyList.length === 0 ? (
-                <p className="text-[11px] text-zinc-500">
-                  Todavía no hay meses archivados — se van a ir guardando solos cada vez que empiece un mes nuevo.
-                </p>
-              ) : (
-                <div className="space-y-1.5">
-                  {historyList.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="flex items-center justify-between px-3 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800"
-                    >
-                      <span className="text-xs text-zinc-200 font-semibold">
-                        {MONTH_NAMES_ES[entry.month - 1]} {entry.year}
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => handleExportHistoryEntry(entry)}
-                        disabled={exportingId === entry.id}
-                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-yellow-400 text-[11px] font-bold cursor-pointer disabled:opacity-60"
-                      >
-                        <Download className="h-3 w-3" />
-                        {exportingId === entry.id ? 'Exportando...' : 'Descargar CSV'}
-                      </button>
-                    </div>
-                  ))}
-                </div>
-              )
-            )}
+            <h4 className="text-xs font-bold text-zinc-400 flex items-center gap-2 mb-1.5">
+              <History className="h-4 w-4 text-yellow-400" />
+              <span>Histórico de Meses Anteriores</span>
+            </h4>
+            <p className="text-[11px] text-zinc-500">
+              Los meses cerrados se guardan solos y se ven como una "foto" de la pizarra en la solapa{' '}
+              <strong className="text-zinc-300">Histórico</strong>.
+            </p>
           </div>
 
           {/* Sección 6: Mantenimiento */}
@@ -554,21 +508,33 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
             <div className="flex flex-wrap gap-2">
               <button
                 type="button"
-                onClick={onResetTodaySales}
+                onClick={() =>
+                  confirmAndRun('¿Restablecer las ventas de HOY a $ 0 para todos los vendedores?', onResetTodaySales)
+                }
                 className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer"
               >
                 Restablecer hoy a $ 0
               </button>
               <button
                 type="button"
-                onClick={onResetMonthSales}
+                onClick={() =>
+                  confirmAndRun(
+                    '⚠️ Esto BORRA todas las ventas, artículos y débitos cargados este mes en esta sede.\n\nEl mes en curso NO queda archivado en el histórico. ¿Seguro que querés continuar?',
+                    onResetMonthSales
+                  )
+                }
                 className="px-2.5 py-1 rounded bg-rose-950/40 hover:bg-rose-900/60 border border-rose-800/50 text-rose-300 text-xs font-medium transition cursor-pointer"
               >
                 Reiniciar ventas acumuladas
               </button>
               <button
                 type="button"
-                onClick={onLoadDemoData}
+                onClick={() =>
+                  confirmAndRun(
+                    '⚠️ Esto REEMPLAZA los vendedores, objetivos y ventas de esta sede por datos de DEMOSTRACIÓN.\n\nSe pierden los datos actuales. ¿Seguro que querés continuar?',
+                    onLoadDemoData
+                  )
+                }
                 className="px-2.5 py-1 rounded bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-300 text-xs font-medium transition cursor-pointer"
               >
                 Restaurar datos demo
@@ -581,7 +547,7 @@ export const AdminPanel: React.FC<AdminPanelProps> = ({
         {/* Footer */}
         <div className="p-3.5 border-t border-zinc-800 flex items-center justify-between bg-zinc-950">
           <span className="text-[11px] text-zinc-500">
-            Cambios guardados localmente
+            Los cambios se guardan en la base de datos al presionar Guardar
           </span>
           <div className="flex items-center gap-2">
             <button
