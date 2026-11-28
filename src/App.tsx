@@ -13,11 +13,26 @@ import { SedeSwitcher } from './components/SedeSwitcher';
 import { UserManagementPanel } from './components/UserManagementPanel';
 import { LoginScreen } from './components/LoginScreen';
 import { AuthProvider, useAuth } from './contexts/AuthContext';
-import { fetchAccessibleSedes, fetchSede, saveSede, subscribeToSede, createSede, archiveSedeMonth } from './lib/sedeData';
+import {
+  fetchAccessibleSedes,
+  fetchSede,
+  saveSede,
+  subscribeToSede,
+  createSede,
+  archiveSedeMonth,
+  canonicalSedeState,
+} from './lib/sedeData';
 import { ROLE_LABELS, canEditTargets as canEditTargetsFn, canManageUsers as canManageUsersFn } from './lib/roles';
-import { getAutoPeriodInfo } from './utils/calendar';
+import { HistoryTab } from './components/HistoryTab';
+import { getAutoPeriodInfo, getDaysInMonth, isDaySaturday, parsePeriodString } from './utils/calendar';
 
-type Tab = 'pizarra' | 'vendedores' | 'vista-rapida';
+type Tab = 'pizarra' | 'vendedores' | 'vista-rapida' | 'historico';
+
+// Año/mes de una pizarra (con respaldo al nombre del período si faltan los campos numéricos)
+const periodOf = (c: BranchConfig): { year: number; month: number } =>
+  c.calendarYear && c.calendarMonth
+    ? { year: c.calendarYear, month: c.calendarMonth }
+    : parsePeriodString(c.periodName);
 
 const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAuth>['profile']>; signOut: () => Promise<void> }> = ({
   profile,
@@ -33,8 +48,14 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
   const [sedesLoading, setSedesLoading] = useState(true);
   const [sedeLoading, setSedeLoading] = useState(true);
 
+  // Clave estable del perfil: Supabase vuelve a avisar "sesión iniciada" cada vez que se
+  // vuelve a la pestaña, lo que creaba un perfil "nuevo" (mismos datos) y recargaba todo,
+  // mostrando "Cargando sedes..." y cerrando lo que se estaba editando.
+  const profileKey = `${profile.id}|${profile.role}|${[...profile.sedeIds].sort().join(',')}`;
+  const sedesLoadedOnceRef = useRef(false);
+
   const loadSedes = useCallback(async () => {
-    setSedesLoading(true);
+    if (!sedesLoadedOnceRef.current) setSedesLoading(true);
     try {
       const list = await fetchAccessibleSedes(profile);
       setSedes(list);
@@ -42,9 +63,11 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
     } catch (err) {
       console.error('No se pudieron cargar las sedes', err);
     } finally {
+      sedesLoadedOnceRef.current = true;
       setSedesLoading(false);
     }
-  }, [profile]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profileKey]);
 
   useEffect(() => {
     loadSedes();
@@ -53,7 +76,21 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
   // --- Datos de la sede activa (config + vendedores), sincronizados con Supabase ---
   const [config, setConfig] = useState<BranchConfig | null>(null);
   const [sellers, setSellers] = useState<Seller[]>([]);
+  const [loadError, setLoadError] = useState(false);
   const remoteUpdateRef = useRef(false);
+
+  // Copias "al día" de config/sellers para usarlas dentro de temporizadores y eventos.
+  const configRef = useRef<BranchConfig | null>(null);
+  const sellersRef = useRef<Seller[]>([]);
+  configRef.current = config;
+  sellersRef.current = sellers;
+
+  // Hay cambios locales todavía sin confirmar como guardados en Supabase.
+  const dirtyRef = useRef(false);
+  const saveSeqRef = useRef(0);
+  // Últimos estados que ESTE dispositivo guardó. Supabase Realtime devuelve cada guardado
+  // como un "eco"; si ese eco se aplicara, pisaría lo que se escribió después y se perdería.
+  const recentSavedRef = useRef<string[]>([]);
 
   // A qué sede pertenecen REALMENTE los `config`/`sellers` que hay en memoria en este momento.
   // Es la clave del blindaje: mientras cambia de sede, `currentSedeId` puede actualizarse
@@ -66,6 +103,9 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
     if (!currentSedeId) return;
     let active = true;
     setSedeLoading(true);
+    setLoadError(false);
+    dirtyRef.current = false;
+    recentSavedRef.current = [];
     fetchSede(currentSedeId)
       .then((state) => {
         if (!active || !state) return;
@@ -73,27 +113,65 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
         loadedSedeIdRef.current = currentSedeId;
         setConfig(state.config);
         setSellers(state.sellers);
-        setSelectedDay(state.config.currentWorkingDay);
+        // Se abre parado en "hoy" según el calendario real (no en el día que quedó guardado,
+        // que puede ser de un día anterior).
+        const auto = getAutoPeriodInfo();
+        const sameMonth = state.config.calendarYear === auto.year && state.config.calendarMonth === auto.month;
+        setSelectedDay(!state.config.calendarYear || sameMonth ? auto.day : state.config.currentWorkingDay);
+      })
+      .catch((err) => {
+        console.error('No se pudo cargar la sede', err);
+        if (active) setLoadError(true);
       })
       .finally(() => active && setSedeLoading(false));
 
     const unsubscribe = subscribeToSede(currentSedeId, (state) => {
+      // Es el eco de algo que guardé yo mismo: ya está en pantalla, no se vuelve a aplicar.
+      const incoming = canonicalSedeState(state.config, state.sellers);
+      if (recentSavedRef.current.includes(incoming)) return;
+      // Hay cambios míos por guardar: se priorizan (se van a guardar enseguida) en vez de
+      // pisarlos con lo que llegó de otro dispositivo.
+      if (dirtyRef.current) return;
       remoteUpdateRef.current = true;
       loadedSedeIdRef.current = currentSedeId;
       setConfig(state.config);
       setSellers(state.sellers);
     });
 
+    // Al volver a la pestaña (celular que se bloqueó, TV, etc.) la conexión en vivo pudo
+    // haberse cortado: se vuelve a leer la sede para no trabajar con datos viejos.
+    const onVisible = () => {
+      if (document.visibilityState !== 'visible' || dirtyRef.current) return;
+      fetchSede(currentSedeId)
+        .then((state) => {
+          if (!active || !state || dirtyRef.current) return;
+          const cur = configRef.current;
+          if (cur && canonicalSedeState(cur, sellersRef.current) === canonicalSedeState(state.config, state.sellers)) return;
+          remoteUpdateRef.current = true;
+          loadedSedeIdRef.current = currentSedeId;
+          setConfig(state.config);
+          setSellers(state.sellers);
+        })
+        .catch(() => {});
+    };
+    document.addEventListener('visibilitychange', onVisible);
+
     return () => {
       active = false;
       unsubscribe();
+      document.removeEventListener('visibilitychange', onVisible);
     };
   }, [currentSedeId]);
 
   // Sincronizar el día/mes automáticamente con el calendario real (sin tocar nada a mano).
   // Si cambió el mes desde la última vez que se abrió la app, primero archiva el mes
-  // anterior completo en el histórico y después resetea la pizarra para el mes nuevo,
-  // conservando los objetivos de cada vendedor (solo se reinician las ventas cargadas).
+  // anterior completo en el histórico y SOLO si eso salió bien resetea la pizarra para el
+  // mes nuevo, conservando los objetivos de cada vendedor (solo se reinician las ventas).
+  // Si el archivado falla, NO se borra nada: se avisa y se reintenta solo.
+  const [archiveError, setArchiveError] = useState(false);
+  const [archiveRetry, setArchiveRetry] = useState(0);
+  const archivingRef = useRef(false);
+
   useEffect(() => {
     if (!config || !currentSedeId) return;
 
@@ -139,29 +217,43 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
       config.calendarYear > auto.year || (config.calendarYear === auto.year && config.calendarMonth > auto.month);
     if (configIsAfterAuto) return;
 
+    if (archivingRef.current) return;
+    archivingRef.current = true;
+
     const sedeIdAtStart = currentSedeId;
+    const configAtStart = config;
+    const sellersAtStart = sellers;
 
     (async () => {
       try {
-        await archiveSedeMonth(sedeIdAtStart, config, sellers);
+        await archiveSedeMonth(sedeIdAtStart, configAtStart, sellersAtStart);
+        setArchiveError(false);
       } catch (err) {
+        // Archivo fallido => NO se resetea nada. Los datos del mes quedan intactos.
         console.error('No se pudo archivar el mes anterior en el histórico', err);
+        setArchiveError(true);
+        archivingRef.current = false;
+        setTimeout(() => setArchiveRetry((n) => n + 1), 15000);
+        return;
       }
+
+      archivingRef.current = false;
 
       // Blindaje 4: si mientras se archivaba el usuario cambió de sede, no tocar el
       // estado local — ya pertenece a otra sede que se está cargando/guardando por su cuenta.
       if (loadedSedeIdRef.current !== sedeIdAtStart) return;
 
-      const resetSellers = sellers.map((s) => ({
-        ...s,
-        currentSales: 0,
-        todaySales: 0,
-        dailySalesHistory: {},
-        articulosHistory: {},
-        debitosAutomaticosCount: 0,
-        transactionsCount: 0,
-      }));
-      setSellers(resetSellers);
+      setSellers((prev) =>
+        prev.map((s) => ({
+          ...s,
+          currentSales: 0,
+          todaySales: 0,
+          dailySalesHistory: {},
+          articulosHistory: {},
+          debitosAutomaticosCount: 0,
+          transactionsCount: 0,
+        }))
+      );
       setConfig((prev) =>
         prev
           ? {
@@ -178,12 +270,39 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
             }
           : prev
       );
+      setSelectedDay(auto.day);
     })();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config?.calendarYear, config?.calendarMonth, currentSedeId, sedeLoading]);
+  }, [config?.calendarYear, config?.calendarMonth, currentSedeId, sedeLoading, archiveRetry]);
+
+  // Si la app queda abierta de un día para otro (por ejemplo en una TV), el día no avanzaba
+  // hasta recargar a mano. Cada minuto se compara con la fecha real: si cambió el día se
+  // actualiza solo, y si cambió el mes se recarga la página para que corra el archivado.
+  useEffect(() => {
+    const id = setInterval(() => {
+      const cur = configRef.current;
+      if (!cur || !cur.calendarYear || !cur.calendarMonth || dirtyRef.current) return;
+      const auto = getAutoPeriodInfo();
+      const sameMonth = cur.calendarYear === auto.year && cur.calendarMonth === auto.month;
+      if (!sameMonth) {
+        const afterAuto =
+          cur.calendarYear > auto.year || (cur.calendarYear === auto.year && cur.calendarMonth > auto.month);
+        if (!afterAuto) window.location.reload();
+        return;
+      }
+      if (cur.currentWorkingDay !== auto.day) {
+        const previousToday = cur.currentWorkingDay;
+        setConfig((prev) => (prev ? { ...prev, currentWorkingDay: auto.day } : prev));
+        // Si se estaba mirando "hoy", se acompaña al día nuevo
+        setSelectedDay((sel) => (sel === previousToday ? auto.day : sel));
+      }
+    }, 60000);
+    return () => clearInterval(id);
+  }, []);
 
   // Guardar en Supabase cuando config/sellers cambian LOCALMENTE (no por eco de Realtime)
   const [saveError, setSaveError] = useState(false);
+  const [saveRetry, setSaveRetry] = useState(0);
   useEffect(() => {
     if (!currentSedeId || !config) return;
     if (remoteUpdateRef.current) {
@@ -194,17 +313,28 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
     // sede activa — corta cualquier resto de la condición de carrera de cambio de sede.
     if (loadedSedeIdRef.current !== currentSedeId) return;
 
+    dirtyRef.current = true;
+    const seq = ++saveSeqRef.current;
+    const sedeIdToSave = currentSedeId;
+
     const t = setTimeout(() => {
-      saveSede(currentSedeId, config, sellers)
-        .then(() => setSaveError(false))
+      const snapshot = canonicalSedeState(config, sellers);
+      recentSavedRef.current = [...recentSavedRef.current.slice(-19), snapshot];
+      saveSede(sedeIdToSave, config, sellers)
+        .then(() => {
+          setSaveError(false);
+          if (seq === saveSeqRef.current) dirtyRef.current = false;
+        })
         .catch((err) => {
           console.error('Error al guardar la sede', err);
           setSaveError(true);
+          // Reintento automático: los cambios siguen en pantalla y se vuelven a intentar.
+          setTimeout(() => setSaveRetry((n) => n + 1), 5000);
         });
     }, 400);
     return () => clearTimeout(t);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [config, sellers]);
+  }, [config, sellers, saveRetry]);
 
   // --- Día seleccionado, modales, pantalla completa, tabs ---
   const [selectedDay, setSelectedDay] = useState<number>(1);
@@ -214,10 +344,16 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [activeTab, setActiveTab] = useState<Tab>('pizarra');
 
+  // El día seleccionado es un día del MES (1..28/31), así que el tope es la cantidad de días
+  // del mes y NO la cantidad de días laborables. Antes se comparaba contra totalWorkingDays
+  // (que no cuenta domingos: 25 en noviembre) y por eso cualquier día mayor a 25 volvía solo
+  // al día 25 — "bloqueando" la pizarra y la edición de objetivos de los últimos días del mes.
   useEffect(() => {
-    if (config && selectedDay > config.totalWorkingDays) {
-      setSelectedDay(config.totalWorkingDays);
-    }
+    if (!config) return;
+    const { year, month } = periodOf(config);
+    const maxDay = getDaysInMonth(year, month);
+    if (selectedDay > maxDay) setSelectedDay(maxDay);
+    if (selectedDay < 1) setSelectedDay(1);
   }, [config, selectedDay]);
 
   // --- Cálculos de negocio ---
@@ -339,7 +475,9 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
     if (adjustDayTarget) {
       setConfig((prev) => {
         if (!prev) return prev;
-        const defaultBaseTarget = prev.isSaturdayMode
+        const { year: py, month: pm } = periodOf(prev);
+        const dayIsSaturday = isDaySaturday(dayNumber, py, pm);
+        const defaultBaseTarget = dayIsSaturday
           ? prev.saturdayBranchTarget || globalMetrics.saturdayTargetSede
           : prev.customDailyTarget || globalMetrics.baseDailyTarget;
         const newTarget = defaultBaseTarget + amount;
@@ -396,7 +534,17 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
   };
 
   const handleResetMonthSales = () => {
-    setSellers((prev) => prev.map((s) => ({ ...s, currentSales: 0, todaySales: 0, dailySalesHistory: {}, transactionsCount: 0 })));
+    setSellers((prev) =>
+      prev.map((s) => ({
+        ...s,
+        currentSales: 0,
+        todaySales: 0,
+        dailySalesHistory: {},
+        articulosHistory: {},
+        debitosAutomaticosCount: 0,
+        transactionsCount: 0,
+      }))
+    );
   };
 
   const handleLoadDemoData = () => {
@@ -444,6 +592,23 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
     );
   }
 
+  if (loadError && !config) {
+    return (
+      <div className="min-h-screen bg-zinc-950 text-zinc-100 flex items-center justify-center p-6">
+        <div className="max-w-sm text-center space-y-3">
+          <p className="text-sm text-zinc-300">No se pudo cargar la sede. Revisá tu conexión.</p>
+          <button
+            type="button"
+            onClick={() => window.location.reload()}
+            className="text-xs text-yellow-400 hover:underline"
+          >
+            Reintentar
+          </button>
+        </div>
+      </div>
+    );
+  }
+
   if (sedeLoading || !config || !globalMetrics) {
     return (
       <div className="min-h-screen bg-zinc-950 text-zinc-400 flex items-center justify-center text-sm">
@@ -457,6 +622,12 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
       {saveError && (
         <div className="bg-red-500/15 border-b border-red-500/30 text-red-300 text-xs text-center py-1.5 px-4">
           No se pudieron guardar los últimos cambios. Revisá tu conexión — se van a reintentar solos al seguir cargando datos.
+        </div>
+      )}
+      {archiveError && (
+        <div className="bg-amber-500/15 border-b border-amber-500/30 text-amber-200 text-xs text-center py-1.5 px-4">
+          Empezó un mes nuevo pero no se pudo archivar el mes anterior, así que por seguridad NO se borró nada. Se reintenta solo
+          cada pocos segundos. Si el aviso no desaparece, avisale al Administrador (puede faltar la tabla del histórico en Supabase).
         </div>
       )}
       <Header
@@ -511,6 +682,15 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
           >
             Vista Rápida
           </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('historico')}
+            className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition ${
+              activeTab === 'historico' ? 'bg-yellow-400 text-zinc-950' : 'text-zinc-400 hover:text-zinc-200'
+            }`}
+          >
+            Histórico
+          </button>
         </div>
       </div>
 
@@ -554,6 +734,8 @@ const AuthenticatedApp: React.FC<{ profile: NonNullable<ReturnType<typeof useAut
           </>
         ) : activeTab === 'vendedores' ? (
           <SellersDetailTab sellerMetrics={sellerMetrics} />
+        ) : activeTab === 'historico' ? (
+          <HistoryTab sedeId={currentSedeId} />
         ) : (
           <QuickBoardView
             sellers={sellers}
