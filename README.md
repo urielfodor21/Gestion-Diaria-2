@@ -32,7 +32,8 @@ permiso.
 ### 2. Correr el schema SQL
 1. En el proyecto de Supabase, andá a **SQL Editor**.
 2. Pegá **todo** el contenido de `supabase/schema.sql` (de este proyecto) y ejecutalo.
-   Esto crea las tablas `sedes` y `profiles`, las políticas de seguridad por rol, y activa Realtime.
+   Esto crea las tablas `sedes`, `profiles` y `sede_history` (el histórico de meses cerrados), las políticas de seguridad por rol, y activa Realtime.
+   - Si tu proyecto ya existía de antes, corré solamente `supabase/sede_history.sql` (es seguro correrlo más de una vez).
 
 ### 3. Obtener las claves de API
 En Supabase → **Project Settings → API** vas a encontrar:
@@ -106,3 +107,10 @@ Cada sede es una fila en la tabla `sedes`. Al cargar una venta o cambiar un
 objetivo, el cambio se guarda en Supabase y se propaga a todos los
 dispositivos que tengan esa misma sede abierta vía Supabase Realtime — no
 hace falta recargar la página.
+
+## Histórico de meses
+Cuando empieza un mes nuevo, la app guarda una "foto" completa del mes que terminó
+(tabla `sede_history`) y recién después vacía la pizarra. Si el guardado falla, **no se
+borra nada** y se muestra un aviso. La solapa **Histórico** muestra cada mes cerrado como
+una réplica de solo lectura de la Pizarra, Vendedores y Vista Rápida (con botón para
+imprimir / guardar como PDF).
