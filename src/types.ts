@@ -131,3 +131,9 @@ export interface SedeHistoryEntry {
   branchName: string;
   archivedAt: string;
 }
+
+// Un mes archivado completo (la "foto" del mes: configuración + vendedores con sus ventas)
+export interface SedeHistorySnapshot extends SedeHistoryEntry {
+  config: BranchConfig;
+  sellers: Seller[];
+}
