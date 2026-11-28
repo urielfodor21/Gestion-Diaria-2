@@ -1,1 +1,13 @@
 @import "tailwindcss";
+
+/* Impresión / "Guardar como PDF" de la foto de un mes archivado */
+@media print {
+  header,
+  .no-print {
+    display: none !important;
+  }
+  * {
+    -webkit-print-color-adjust: exact;
+    print-color-adjust: exact;
+  }
+}
