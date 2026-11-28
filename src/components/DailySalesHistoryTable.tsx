@@ -15,6 +15,7 @@ import { formatARS, formatPercent } from '../utils/formatters';
 import {
   getMonthDays,
   parsePeriodString,
+  countWorkingDaysUpTo,
   CalendarDayInfo,
 } from '../utils/calendar';
 
@@ -24,6 +25,8 @@ interface DailySalesHistoryTableProps {
   selectedDay?: number;
   onSelectDay?: (day: number) => void;
   onUpdateDailySale: (sellerId: string, dayNumber: number, exactAmount: number) => void;
+  // Modo solo lectura (meses archivados): no se puede editar ninguna celda.
+  readOnly?: boolean;
 }
 
 export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
@@ -32,6 +35,7 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
   selectedDay,
   onSelectDay,
   onUpdateDailySale,
+  readOnly = false,
 }) => {
   // Estado para la celda en edición directa
   const [editingCell, setEditingCell] = useState<{
@@ -62,6 +66,12 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
   const monthCalendarDays = getMonthDays(year, month);
   const sundaysCount = monthCalendarDays.filter((d) => d.isSunday).length;
   const saturdaysCount = monthCalendarDays.filter((d) => d.isSaturday).length;
+  // % del mes que "debería" llevarse a hoy: días laborables transcurridos / días laborables totales
+  // (antes se dividía el día del MES por los días laborables, y pasado el día 25 daba más de 100%).
+  const expectedPctToDate =
+    config.totalWorkingDays > 0
+      ? (countWorkingDaysUpTo(year, month, config.currentWorkingDay) / config.totalWorkingDays) * 100
+      : 0;
 
   const displayedDays: CalendarDayInfo[] = hideSundays
     ? monthCalendarDays.filter((d) => !d.isSunday)
@@ -69,6 +79,7 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
 
   // Iniciar edición de una celda
   const handleStartEdit = (sellerId: string, dayNumber: number, currentAmount: number) => {
+    if (readOnly) return;
     setEditingCell({ sellerId, dayNumber });
     setEditValue(currentAmount > 0 ? currentAmount.toString() : '');
   };
@@ -190,7 +201,13 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
             Planilla Histórica de Ventas
           </h3>
           <span className="text-xs text-zinc-400">
-            • Clic en celda para editar • <kbd className="px-1 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300">Enter</kbd> guardar
+            {readOnly ? (
+              <>• Solo lectura</>
+            ) : (
+              <>
+                • Clic en celda para editar • <kbd className="px-1 py-0.5 rounded bg-zinc-800 text-[10px] font-mono text-zinc-300">Enter</kbd> guardar
+              </>
+            )}
           </span>
         </div>
 
@@ -407,7 +424,7 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
                       <td
                         key={day}
                         onClick={() => !d.isSunday && !isEditing && handleStartEdit(seller.id, day, amount)}
-                        className={`px-2 py-2 text-center border-r border-zinc-800/60 font-mono transition cursor-pointer select-none relative ${
+                        className={`px-2 py-2 text-center border-r border-zinc-800/60 font-mono transition ${readOnly ? '' : 'cursor-pointer'} select-none relative ${
                           isSelected
                             ? 'bg-yellow-400/10'
                             : d.isSunday
@@ -431,6 +448,8 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
                         title={
                           d.isSunday
                             ? `Día ${day}: Domingo cerrado`
+                            : readOnly
+                            ? `${seller.name} — Día ${day}`
                             : `Clic para editar venta de ${seller.name} en Día ${day}`
                         }
                       >
@@ -459,7 +478,9 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
                             ) : (
                               <span className="text-zinc-600 font-light">-</span>
                             )}
-                            <Edit3 className="h-3 w-3 text-zinc-500 opacity-0 group-hover/cell:opacity-100 transition-opacity ml-0.5" />
+                            {!readOnly && (
+                              <Edit3 className="h-3 w-3 text-zinc-500 opacity-0 group-hover/cell:opacity-100 transition-opacity ml-0.5" />
+                            )}
                           </div>
                         )}
                       </td>
@@ -482,7 +503,7 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
                       className={`inline-flex items-center px-2 py-0.5 rounded text-[11px] font-bold font-mono ${
                         completionPct >= 100
                           ? 'bg-emerald-500/20 text-emerald-400 border border-emerald-500/30'
-                          : completionPct >= (config.currentWorkingDay / config.totalWorkingDays) * 100
+                          : completionPct >= expectedPctToDate
                           ? 'bg-zinc-800 text-zinc-200 border border-zinc-700'
                           : 'bg-rose-500/15 text-rose-400 border border-rose-500/25'
                       }`}
@@ -586,4 +607,3 @@ export const DailySalesHistoryTable: React.FC<DailySalesHistoryTableProps> = ({
     </div>
   );
 };
-
