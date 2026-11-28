@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, useRef } from 'react';
 import {
   Calendar,
   CheckCircle2,
@@ -47,6 +47,8 @@ interface DailyClosingBoardProps {
   ) => void;
   onOpenCalendar?: () => void;
   readOnly?: boolean;
+  // Modo "foto" de un mes archivado: nada se puede editar ni cargar (ni siquiera ventas).
+  frozen?: boolean;
   onUpdateArticulos: (sellerId: string, dayNumber: number, amount: number) => void;
   onAdjustDebitosCount: (sellerId: string, delta: number) => void;
 }
@@ -65,6 +67,7 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
   onAddPeriodicSaleAndAdjustTarget,
   onOpenCalendar,
   readOnly = false,
+  frozen = false,
   onUpdateArticulos,
   onAdjustDebitosCount,
 }) => {
@@ -120,24 +123,52 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
   const isSelectedSunday = selectedDayInfo?.isSunday ?? false;
   const isSelectedSaturday = (selectedDayInfo?.isSaturday ?? false) || (config.isSaturdayMode && selectedDay === config.currentWorkingDay);
 
-  // Sincronizar inputs cuando cambia el día seleccionado o los vendedores
+  // Input que el usuario tiene enfocado en este momento. Mientras se está escribiendo en un
+  // campo, NO se lo pisa con datos que llegan de otro dispositivo o de un guardado anterior.
+  const focusedInputRef = useRef<string | null>(null);
+
+  // Al cambiar de día: se cierra el editor de objetivo y se suelta el foco guardado.
   useEffect(() => {
-    const updated: Record<string, string> = {};
-    sellers.forEach((s) => {
-      const val = s.dailySalesHistory?.[selectedDay] ?? (selectedDay === config.currentWorkingDay ? s.todaySales : 0);
-      updated[s.id] = val > 0 ? val.toString() : '';
-    });
-    setInputValues(updated);
+    focusedInputRef.current = null;
+    setIsEditingDayTarget(false);
+  }, [selectedDay]);
 
-    // Sincronizar inputs de Artículos del día seleccionado
-    const updatedArticulos: Record<string, string> = {};
-    sellers.forEach((s) => {
-      const val = s.articulosHistory?.[selectedDay] ?? 0;
-      updatedArticulos[s.id] = val > 0 ? val.toString() : '';
+  // Sincronizar los inputs de ventas / artículos con los datos (cambio de día, o datos
+  // nuevos de otro dispositivo), respetando el campo que se está tipeando.
+  useEffect(() => {
+    setInputValues((prev) => {
+      const updated: Record<string, string> = {};
+      sellers.forEach((s) => {
+        if (focusedInputRef.current === `ventas:${s.id}` && prev[s.id] !== undefined) {
+          updated[s.id] = prev[s.id];
+          return;
+        }
+        const val = s.dailySalesHistory?.[selectedDay] ?? (selectedDay === config.currentWorkingDay ? s.todaySales : 0);
+        updated[s.id] = val > 0 ? val.toString() : '';
+      });
+      return updated;
     });
-    setArticulosInputValues(updatedArticulos);
 
-    // Actualizar campos del editor de objetivo del día
+    setArticulosInputValues((prev) => {
+      const updatedArticulos: Record<string, string> = {};
+      sellers.forEach((s) => {
+        if (focusedInputRef.current === `articulos:${s.id}` && prev[s.id] !== undefined) {
+          updatedArticulos[s.id] = prev[s.id];
+          return;
+        }
+        const val = s.articulosHistory?.[selectedDay] ?? 0;
+        updatedArticulos[s.id] = val > 0 ? val.toString() : '';
+      });
+      return updatedArticulos;
+    });
+  }, [selectedDay, sellers, config.currentWorkingDay]);
+
+  // Campos del editor de objetivo del día. Antes esto estaba en el mismo efecto que los
+  // inputs de ventas, y cada vez que llegaba CUALQUIER cambio (una venta cargada en otro
+  // dispositivo, un guardado, etc.) se cerraba el editor y se borraba lo que se estaba
+  // escribiendo. Ahora solo se recargan los campos cuando el editor está cerrado.
+  useEffect(() => {
+    if (isEditingDayTarget) return;
     const currentOverride = config.dailyTargetOverrides?.[selectedDay];
     const currentNote = config.dailyTargetNotes?.[selectedDay] || '';
     if (currentOverride !== undefined) {
@@ -153,8 +184,15 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
       setCustomTargetInput(String(defaultGoal));
       setCustomNoteInput('');
     }
-    setIsEditingDayTarget(false);
-  }, [selectedDay, sellers, config, isSelectedSunday, isSelectedSaturday]);
+  }, [
+    selectedDay,
+    config,
+    globalMetrics.baseDailyTarget,
+    globalMetrics.saturdayTargetSede,
+    isSelectedSunday,
+    isSelectedSaturday,
+    isEditingDayTarget,
+  ]);
 
   const handleInputChange = (sellerId: string, val: string) => {
     const clean = val.replace(/[^0-9]/g, '');
@@ -162,6 +200,7 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
   };
 
   const handleApplyAmount = (sellerId: string) => {
+    if (frozen) return;
     const raw = inputValues[sellerId] || '0';
     const amount = parseInt(raw, 10) || 0;
     onUpdateDailySale(sellerId, selectedDay, amount);
@@ -185,6 +224,7 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
   };
 
   const handleApplyArticulos = (sellerId: string) => {
+    if (frozen) return;
     const raw = articulosInputValues[sellerId] || '0';
     const amount = parseInt(raw, 10) || 0;
     onUpdateArticulos(sellerId, selectedDay, amount);
@@ -933,13 +973,19 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
                     inputMode="numeric"
                     placeholder="0"
                     value={inputValues[seller.id] !== undefined ? inputValues[seller.id] : ''}
+                    disabled={frozen}
+                    onFocus={() => { focusedInputRef.current = `ventas:${seller.id}`; }}
                     onChange={(e) => handleInputChange(seller.id, e.target.value)}
-                    onBlur={() => handleApplyAmount(seller.id)}
+                    onBlur={() => {
+                      if (focusedInputRef.current === `ventas:${seller.id}`) focusedInputRef.current = null;
+                      handleApplyAmount(seller.id);
+                    }}
                     onKeyDown={(e) => handleKeyDown(e, seller.id)}
-                    className="w-full bg-zinc-900 border border-zinc-700 rounded-lg pl-7 pr-3 py-1.5 text-xs sm:text-sm font-mono font-bold text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-yellow-400 focus:ring-1 focus:ring-yellow-400 transition"
+                    className="w-full bg-zinc-900 border border-zinc-700 rounded-lg pl-7 pr-3 py-1.5 text-xs sm:text-sm font-mono font-bold text-zinc-100 placeholder-zinc-600 focus:outline-none focus:border-yellow-400 focus:ring-1 focus:ring-yellow-400 disabled:opacity-70 transition"
                   />
                 </div>
 
+                {!frozen && (
                 <button
                   type="button"
                   onClick={() => handleApplyAmount(seller.id)}
@@ -962,6 +1008,7 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
                     </>
                   )}
                 </button>
+                )}
 
                 {/* Botón directo para ajustar el objetivo del día con este ingreso puntual */}
                 {isPeriodic && !readOnly && (
@@ -979,8 +1026,8 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
 
               {/* Artículos y Débitos Automáticos — objetivo mensual, bien compacto */}
               {!isPeriodic && (() => {
-                const articulosAcum = Object.values(seller.articulosHistory || {}).reduce(
-                  (a, v) => a + (Number(v) || 0), 0
+                const articulosAcum = (Object.values(seller.articulosHistory || {}) as number[]).reduce(
+                  (a: number, v: number) => a + (Number(v) || 0), 0
                 );
                 const articulosObj = seller.articulosTarget || 0;
                 const articulosFalta = Math.max(0, articulosObj - articulosAcum);
@@ -999,10 +1046,14 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
                           type="text"
                           inputMode="numeric"
                           placeholder="0"
-                          disabled={readOnly}
+                          disabled={frozen}
                           value={articulosInputValues[seller.id] !== undefined ? articulosInputValues[seller.id] : ''}
+                          onFocus={() => { focusedInputRef.current = `articulos:${seller.id}`; }}
                           onChange={(e) => handleArticulosInputChange(seller.id, e.target.value)}
-                          onBlur={() => handleApplyArticulos(seller.id)}
+                          onBlur={() => {
+                            if (focusedInputRef.current === `articulos:${seller.id}`) focusedInputRef.current = null;
+                            handleApplyArticulos(seller.id);
+                          }}
                           onKeyDown={(e) => handleArticulosKeyDown(e, seller.id)}
                           className="w-full bg-zinc-900 border border-zinc-800 rounded-md pl-5 pr-1.5 py-1 font-mono text-zinc-300 placeholder-zinc-700 focus:outline-none focus:border-yellow-400 disabled:opacity-50 transition"
                           title="De la venta ya cargada, cuánto fue en artículos hoy (no se suma aparte)"
@@ -1027,7 +1078,7 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
                           /{debitosObj}{debitosFalta > 0 && <span className="text-zinc-600"> · faltan {debitosFalta}</span>}
                         </span>
                       )}
-                      {!readOnly && (
+                      {!frozen && (
                         <div className="flex items-center gap-1 ml-0.5">
                           <button
                             type="button"
@@ -1126,7 +1177,7 @@ export const DailyClosingBoard: React.FC<DailyClosingBoardProps> = ({
                       Ajustar el objetivo diario de este día
                     </span>
                     <span className="text-[11px] text-zinc-400 leading-tight block mt-0.5">
-                      Se suma al objetivo base del día ({formatARS(config.isSaturdayMode ? (config.saturdayBranchTarget || globalMetrics.saturdayTargetSede) : (config.customDailyTarget || globalMetrics.baseDailyTarget))}).
+                      Se suma al objetivo base del día ({formatARS(isSelectedSaturday ? (config.saturdayBranchTarget || globalMetrics.saturdayTargetSede) : (config.customDailyTarget || globalMetrics.baseDailyTarget))}).
                     </span>
                   </div>
                 </label>
