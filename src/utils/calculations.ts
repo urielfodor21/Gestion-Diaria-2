@@ -1,5 +1,13 @@
 import { BranchConfig, GlobalCalculations, Seller, SellerCalculations } from '../types';
-import { isDaySaturday, isDaySunday, parsePeriodString, countSundays, countSaturdays } from './calendar';
+import {
+  isDaySaturday,
+  isDaySunday,
+  parsePeriodString,
+  countSundays,
+  countSaturdays,
+  countWorkingDaysUpTo,
+  countRemainingWorkingDays,
+} from './calendar';
 
 /**
  * Calcula, día por día, cuánto se esperaba vender hasta el día actual (inclusive),
@@ -59,8 +67,17 @@ export const calculateSellerMetrics = (
   );
   const todaySalesValue = Number(history[currentWorkingDay]) || 0;
 
-  // Días restantes para el cálculo del ritmo diario (mínimo 1)
-  const remainingDays = Math.max(1, totalWorkingDays - currentWorkingDay);
+  // Período del calendario (año/mes) de esta pizarra
+  const { year, month } = config.calendarYear && config.calendarMonth
+    ? { year: config.calendarYear, month: config.calendarMonth }
+    : parsePeriodString(config.periodName);
+
+  // Días laborables que quedan DESPUÉS de hoy (mínimo 1). Antes se restaba
+  // totalWorkingDays - currentWorkingDay, pero currentWorkingDay es el día del MES (1..31)
+  // y totalWorkingDays es una cantidad de días laborables (sin domingos): a partir del
+  // día 26 (en meses de 25 laborables) esa resta daba negativo y quedaba clavada en 1.
+  const remainingDays = Math.max(1, countRemainingWorkingDays(year, month, currentWorkingDay));
+  const elapsedWorkingDays = countWorkingDaysUpTo(year, month, currentWorkingDay);
 
   // 1. Porcentaje total alcanzado
   const completionPercent = (sales / target) * 100;
@@ -75,9 +92,6 @@ export const calculateSellerMetrics = (
   const baseDailyTarget = isPeriodic || totalWorkingDays <= 0 ? 0 : Math.round(target / totalWorkingDays);
 
   // Detección de día sábado o domingo según calendario
-  const { year, month } = config.calendarYear && config.calendarMonth
-    ? { year: config.calendarYear, month: config.calendarMonth }
-    : parsePeriodString(config.periodName);
   const isTodaySat = isSaturdayMode || isDaySaturday(currentWorkingDay, year, month);
   const isTodaySun = isDaySunday(currentWorkingDay, year, month);
 
@@ -134,7 +148,7 @@ export const calculateSellerMetrics = (
   // Proyección de cierre de mes para este vendedor: se escala el objetivo mensual por el
   // % de cumplimiento respecto de lo esperado a la fecha (ya calculado día por día arriba).
   // Así, estar arriba de lo esperado implica necesariamente proyectar arriba del 100%.
-  const currentDailyRate = currentWorkingDay > 0 ? sales / currentWorkingDay : 0;
+  const currentDailyRate = elapsedWorkingDays > 0 ? sales / elapsedWorkingDays : 0;
   const linearProjection = Math.round(currentDailyRate * totalWorkingDays);
   const performanceRatio = expectedSalesToDate > 0 ? sales / expectedSalesToDate : null;
   const projectedMonthEnd = performanceRatio !== null ? Math.round(target * performanceRatio) : linearProjection;
@@ -211,7 +225,9 @@ export const calculateGlobalMetrics = (
   const sellersSaturdaySum = sellers.reduce((acc, s) => acc + (s.saturdayTarget || 0), 0);
 
   const effectiveGlobalTarget = autoSumGlobalTarget ? sellersTargetSum : Math.max(1, globalTarget);
-  const remainingDays = Math.max(1, totalWorkingDays - currentWorkingDay);
+  // Ver nota en calculateSellerMetrics: días laborables que quedan después de hoy.
+  const remainingDays = Math.max(1, countRemainingWorkingDays(year, month, currentWorkingDay));
+  const elapsedWorkingDays = countWorkingDaysUpTo(year, month, currentWorkingDay);
 
   const completionPercent = effectiveGlobalTarget > 0 ? (totalSales / effectiveGlobalTarget) * 100 : 0;
 
@@ -281,7 +297,7 @@ export const calculateGlobalMetrics = (
   // "Vista Rápida"). Antes se usaba una tasa diaria promedio que no guardaba relación
   // directa con "lo esperado" y podía mostrar, por ejemplo, "arriba de lo esperado" junto
   // con una proyección de cierre por debajo del 100% del objetivo — una contradicción.
-  const currentDailyRate = currentWorkingDay > 0 ? totalSales / currentWorkingDay : 0;
+  const currentDailyRate = elapsedWorkingDays > 0 ? totalSales / elapsedWorkingDays : 0;
   const linearProjection = Math.round(currentDailyRate * totalWorkingDays);
   const performanceRatio = expectedSalesToDate > 0 ? totalSales / expectedSalesToDate : null;
   const projectedMonthEnd =
