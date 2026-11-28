@@ -1,6 +1,7 @@
 import React from 'react';
 import { Settings, Sheet, Maximize2, Minimize2, Users, LogOut } from 'lucide-react';
 import { BranchConfig } from '../types';
+import { countWorkingDaysUpTo, parsePeriodString } from '../utils/calendar';
 
 interface HeaderProps {
   config: BranchConfig;
@@ -29,6 +30,13 @@ export const Header: React.FC<HeaderProps> = ({
   canManageUsers,
   onOpenUsers,
 }) => {
+  // "Día 27" es el día del mes; los días laborables (sin domingos) se cuentan aparte.
+  const { year, month } =
+    config.calendarYear && config.calendarMonth
+      ? { year: config.calendarYear, month: config.calendarMonth }
+      : parsePeriodString(config.periodName);
+  const elapsedWorkingDays = countWorkingDaysUpTo(year, month, config.currentWorkingDay);
+
   return (
     <header className="bg-zinc-900 border-b border-zinc-800 text-zinc-100 sticky top-0 z-30 shadow-md">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-3">
@@ -52,7 +60,7 @@ export const Header: React.FC<HeaderProps> = ({
                 {sedeSwitcher}
               </div>
               <p className="text-xs text-zinc-400">
-                {config.branchName} • <span className="text-zinc-200 font-semibold">{config.periodName}</span> • Día {config.currentWorkingDay} de {config.totalWorkingDays}
+                {config.branchName} • <span className="text-zinc-200 font-semibold">{config.periodName}</span> • Día {config.currentWorkingDay} ({elapsedWorkingDays} de {config.totalWorkingDays} laborables)
               </p>
             </div>
           </div>
