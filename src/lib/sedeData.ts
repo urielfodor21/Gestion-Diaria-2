@@ -1,5 +1,5 @@
 import { supabase } from './supabaseClient';
-import { BranchConfig, Seller, SedeSummary, UserProfile, SedeHistoryEntry } from '../types';
+import { BranchConfig, Seller, SedeSummary, UserProfile, SedeHistorySnapshot } from '../types';
 import { INITIAL_BRANCH_CONFIG, INITIAL_SELLERS } from '../data/initialData';
 import { getAutoPeriodInfo } from '../utils/calendar';
 
@@ -8,6 +8,30 @@ export interface SedeState {
   name: string;
   config: BranchConfig;
   sellers: Seller[];
+}
+
+// Serializa un valor ordenando las claves de los objetos. Postgres (jsonb) reordena las claves
+// al guardar, así que para comparar "lo que guardé" con "lo que me devuelve Realtime" hay que
+// compararlos en forma canónica y no como texto crudo.
+function stableStringify(value: unknown): string {
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  if (value && typeof value === 'object') {
+    const obj = value as Record<string, unknown>;
+    return (
+      '{' +
+      Object.keys(obj)
+        .filter((k) => obj[k] !== undefined)
+        .sort()
+        .map((k) => JSON.stringify(k) + ':' + stableStringify(obj[k]))
+        .join(',') +
+      '}'
+    );
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+export function canonicalSedeState(config: BranchConfig, sellers: Seller[]): string {
+  return stableStringify({ config, sellers });
 }
 
 export async function fetchAccessibleSedes(profile: UserProfile): Promise<SedeSummary[]> {
@@ -87,9 +111,25 @@ export async function createSede(name: string): Promise<SedeSummary> {
 
 // Guarda una "foto" completa del mes (config + vendedores) antes de resetear la
 // pizarra para el mes nuevo, así no se pierde la información.
+//
+// IMPORTANTE: si esta función lanza un error, quien la llama NO debe resetear las
+// ventas (ver App.tsx). Primero se asegura que el mes esté a salvo en la base, recién
+// después se vacía la pizarra.
 export async function archiveSedeMonth(sedeId: string, config: BranchConfig, sellers: Seller[]) {
-  if (!supabase) return;
+  if (!supabase) throw new Error('Supabase no está configurado.');
   if (!config.calendarYear || !config.calendarMonth) return;
+
+  // Si dos dispositivos abren la app a la vez el día 1, evitamos archivar el mismo mes dos veces.
+  const { data: existing, error: existingErr } = await supabase
+    .from('sede_history')
+    .select('id')
+    .eq('sede_id', sedeId)
+    .eq('year', config.calendarYear)
+    .eq('month', config.calendarMonth)
+    .limit(1);
+  if (existingErr) throw existingErr;
+  if (existing && existing.length > 0) return;
+
   const { error } = await supabase.from('sede_history').insert({
     sede_id: sedeId,
     year: config.calendarYear,
@@ -101,13 +141,16 @@ export async function archiveSedeMonth(sedeId: string, config: BranchConfig, sel
   if (error) throw error;
 }
 
-export async function fetchSedeHistoryList(sedeId: string): Promise<SedeHistoryEntry[]> {
+// Lista de meses archivados de una sede, con los datos completos de cada uno
+// (config + vendedores) para poder mostrar el "screenshot" de cada mes.
+export async function fetchSedeHistory(sedeId: string): Promise<SedeHistorySnapshot[]> {
   if (!supabase) return [];
   const { data, error } = await supabase
     .from('sede_history')
-    .select('id, year, month, branch_name, archived_at')
+    .select('id, year, month, branch_name, archived_at, config, sellers')
     .eq('sede_id', sedeId)
-    .order('archived_at', { ascending: false });
+    .order('year', { ascending: false })
+    .order('month', { ascending: false });
   if (error) throw error;
   return (data || []).map((r) => ({
     id: r.id,
@@ -115,17 +158,7 @@ export async function fetchSedeHistoryList(sedeId: string): Promise<SedeHistoryE
     month: r.month,
     branchName: r.branch_name,
     archivedAt: r.archived_at,
+    config: r.config as BranchConfig,
+    sellers: (r.sellers || []) as Seller[],
   }));
-}
-
-export async function fetchSedeHistoryEntryFull(id: string): Promise<{ config: BranchConfig; sellers: Seller[] } | null> {
-  if (!supabase) return null;
-  const { data, error } = await supabase
-    .from('sede_history')
-    .select('config, sellers')
-    .eq('id', id)
-    .maybeSingle();
-  if (error) throw error;
-  if (!data) return null;
-  return { config: data.config as BranchConfig, sellers: data.sellers as Seller[] };
 }
