@@ -86,6 +86,24 @@ export const countWorkingDays = (year: number, month: number): number => {
 };
 
 /**
+ * Cuenta cuántos días laborables (sin domingos) hay entre el día 1 y `uptoDay`, ambos incluidos.
+ * Sirve para convertir "día del mes" (ej. 27) en "días laborables transcurridos" (ej. 23),
+ * que es lo que hay que comparar contra `totalWorkingDays`.
+ */
+export const countWorkingDaysUpTo = (year: number, month: number, uptoDay: number): number => {
+  const days = getMonthDays(year, month);
+  return days.filter((d) => d.isWorkingDay && d.dayNumber <= uptoDay).length;
+};
+
+/**
+ * Cuenta cuántos días laborables (sin domingos) quedan DESPUÉS de `day` hasta fin de mes.
+ */
+export const countRemainingWorkingDays = (year: number, month: number, day: number): number => {
+  const days = getMonthDays(year, month);
+  return days.filter((d) => d.isWorkingDay && d.dayNumber > day).length;
+};
+
+/**
  * Cuenta cuántos sábados tiene el mes.
  */
 export const countSaturdays = (year: number, month: number): number => {
